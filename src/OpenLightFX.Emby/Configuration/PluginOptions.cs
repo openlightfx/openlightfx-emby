@@ -21,7 +21,7 @@ public class PluginOptions : EditableOptionsBase
     // --- Playback Settings ---
     [DisplayName("Global Time Offset (ms)")]
     [Description("Offset in milliseconds (positive = delay lights, negative = advance lights). " +
-        "Use this to compensate for timing differences between the track and your movie file.")]
+        "Changes apply during playback. Use this to compensate for timing differences between the track and your movie file.")]
     public int GlobalTimeOffsetMs { get; set; } = 0;
 
     [DisplayName("Global Brightness Cap (%)")]
@@ -33,8 +33,8 @@ public class PluginOptions : EditableOptionsBase
     [Description("How far ahead to pre-buffer keyframes to compensate for scheduling jitter.")]
     public int LookaheadBufferMs { get; set; } = 2000;
 
-    [DisplayName("Position Poll Interval (ms)")]
-    [Description("How often to check Emby's playback position for drift correction.")]
+    [DisplayName("Position Sync Interval (ms)")]
+    [Description("How often to check Emby's latest playback position for drift correction. Lighting playback is rendered independently in real time; position freshness still depends on what the playback client reports.")]
     public int PollIntervalMs { get; set; } = 500;
 
     [DisplayName("Start Behavior Override")]

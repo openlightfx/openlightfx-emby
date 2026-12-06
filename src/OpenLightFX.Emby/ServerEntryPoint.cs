@@ -18,6 +18,7 @@ using OpenLightFX.Emby.Rooms;
 using OpenLightFX.Emby.Utilities;
 using Openlightfx;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Timers;
 
 /// <summary>
@@ -44,6 +45,7 @@ public class ServerEntryPoint : IServerEntryPoint
 
     // Active lighting sessions keyed by Emby session ID
     private readonly ConcurrentDictionary<string, PlaybackSession> _sessions = new();
+    private readonly ConcurrentDictionary<string, PlaybackPositionReport> _latestPlaybackReports = new();
     private readonly ConcurrentDictionary<string, bool> _playbackLightingSuspended = new();
 
     // Per-session lighting enabled toggle (EMB-152)
@@ -52,12 +54,15 @@ public class ServerEntryPoint : IServerEntryPoint
     // Sessions where no track was found — avoid retrying every progress tick
     private readonly ConcurrentDictionary<string, bool> _noTrackSessions = new();
 
-    // Playback position polling timer
-    private System.Timers.Timer? _pollTimer;
+    // Position synchronization and realtime lighting rendering use independent timers.
+    private System.Timers.Timer? _positionSyncTimer;
+    private System.Timers.Timer? _playbackTickTimer;
 
     private readonly StudioPreviewHost _preview = new();
     private readonly StudioTrackIndex _studioTrackIndex;
     private readonly RoomStore _roomStore;
+
+    private sealed record PlaybackPositionReport(ulong PositionMs, bool IsPaused, long ReceivedAtTicks);
 
     public ServerEntryPoint(
         ISessionManager sessionManager,
@@ -101,12 +106,19 @@ public class ServerEntryPoint : IServerEntryPoint
 
         var options = GetOptions();
         var intervalMs = Math.Max(options.PollIntervalMs, 100);
-        _pollTimer = new System.Timers.Timer(intervalMs);
-        _pollTimer.Elapsed += OnPollTick;
-        _pollTimer.AutoReset = true;
-        _pollTimer.Start();
+        _positionSyncTimer = new System.Timers.Timer(intervalMs);
+        _positionSyncTimer.Elapsed += OnPollTick;
+        _positionSyncTimer.AutoReset = true;
+        _positionSyncTimer.Start();
 
-        _logger.Info("OpenLightFX ready — polling every {0}ms", intervalMs);
+        _playbackTickTimer = new System.Timers.Timer(PlaybackSession.RenderIntervalMs);
+        _playbackTickTimer.Elapsed += OnPlaybackTick;
+        _playbackTickTimer.AutoReset = true;
+        _playbackTickTimer.Start();
+
+        _logger.Info(
+            "OpenLightFX ready — position sync every {0}ms; lighting render every {1}ms",
+            intervalMs, PlaybackSession.RenderIntervalMs);
     }
 
     public void Dispose()
@@ -119,8 +131,10 @@ public class ServerEntryPoint : IServerEntryPoint
         _libraryManager.ItemAdded -= OnLibraryItemChanged;
         _libraryManager.ItemUpdated -= OnLibraryItemChanged;
 
-        _pollTimer?.Stop();
-        _pollTimer?.Dispose();
+        _positionSyncTimer?.Stop();
+        _positionSyncTimer?.Dispose();
+        _playbackTickTimer?.Stop();
+        _playbackTickTimer?.Dispose();
 
         try
         {
@@ -191,6 +205,7 @@ public class ServerEntryPoint : IServerEntryPoint
             if (sessionId == null) return;
 
             Screen.Forget(sessionId);
+            _latestPlaybackReports.TryRemove(sessionId, out _);
             if (_sessions.TryRemove(sessionId, out var session))
             {
                 _ = session.StopAsync();
@@ -235,16 +250,26 @@ public class ServerEntryPoint : IServerEntryPoint
             if (_lightingEnabled.TryGetValue(sessionId, out var enabled) && !enabled)
                 return;
 
-            var playState = e.Session?.PlayState;
-            if (playState == null) return;
+            if (e.PlaybackPositionTicks is not { } positionTicks) return;
 
-            var positionTicks = playState.PositionTicks ?? 0;
-            var positionMs = (ulong)(positionTicks / TimeSpan.TicksPerMillisecond);
+            var positionMs = (ulong)Math.Max(0, positionTicks / TimeSpan.TicksPerMillisecond);
+            _latestPlaybackReports[sessionId] = new PlaybackPositionReport(
+                positionMs, e.IsPaused, Stopwatch.GetTimestamp());
 
-            if (playState.IsPaused)
+            // Buffer progress reports for interval-based synchronization. Pause/resume
+            // and the initial clock anchor are immediate state transitions.
+            if (e.IsPaused)
+            {
+                session.UpdatePosition(
+                    positionMs,
+                    acceptSmallBackwardCorrection: true,
+                    source: "pause event");
                 session.Pause();
-            else
-                session.UpdatePosition(positionMs);
+            }
+            else if (!session.ClockStarted || session.State == PlaybackState.Paused)
+            {
+                session.UpdatePosition(positionMs, source: "start/resume event");
+            }
         }
         catch (Exception ex)
         {
@@ -255,11 +280,47 @@ public class ServerEntryPoint : IServerEntryPoint
     private void OnPollTick(object? sender, ElapsedEventArgs e)
     {
         _ = ExpireScreenLeasesAsync();
+
         foreach (var (sessionId, session) in _sessions)
         {
             try
             {
-                // Skip ticking if lighting is disabled for this session
+                // Skip position synchronization if lighting is disabled for this session.
+                if (_lightingEnabled.TryGetValue(sessionId, out var enabled) && !enabled)
+                    continue;
+
+                if (!_latestPlaybackReports.TryGetValue(sessionId, out var report))
+                    continue;
+
+                if (report.IsPaused)
+                {
+                    session.Pause();
+                    continue;
+                }
+
+                var currentPositionMs = PlaybackPositionSync.EstimateCurrentPositionMs(
+                    report.PositionMs,
+                    report.ReceivedAtTicks,
+                    Stopwatch.GetTimestamp(),
+                    Stopwatch.Frequency);
+                session.UpdatePosition(
+                    currentPositionMs,
+                    acceptSmallBackwardCorrection: true,
+                    source: "interval sync");
+            }
+            catch (Exception ex)
+            {
+                _logger.ErrorException("Error in position sync tick for session {0}", ex, sessionId);
+            }
+        }
+    }
+
+    private void OnPlaybackTick(object? sender, ElapsedEventArgs e)
+    {
+        foreach (var (sessionId, session) in _sessions)
+        {
+            try
+            {
                 if (_lightingEnabled.TryGetValue(sessionId, out var enabled) && !enabled)
                     continue;
 
@@ -267,7 +328,7 @@ public class ServerEntryPoint : IServerEntryPoint
             }
             catch (Exception ex)
             {
-                _logger.ErrorException("Error in poll tick for session {0}", ex, sessionId);
+                _logger.ErrorException("Error in playback render tick for session {0}", ex, sessionId);
             }
         }
     }
@@ -380,7 +441,8 @@ public class ServerEntryPoint : IServerEntryPoint
             }
             _logger.Debug("Room '{0}': {1} bulb(s), {2} channel mapping(s)", room.Name, bulbs.Count, profile.Mappings.Count);
 
-            var session = new PlaybackSession(trackInfo, bulbs, profile, options, _effectFactory, _logger);
+            var session = new PlaybackSession(trackInfo, bulbs, profile, options, _effectFactory, _logger,
+                () => GetOptions().GlobalTimeOffsetMs);
 
             await _preview.ExclusiveAsync(async () =>
             {

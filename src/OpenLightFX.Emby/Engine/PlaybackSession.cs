@@ -17,10 +17,14 @@ using System.Diagnostics;
 /// </summary>
 public class PlaybackSession
 {
+    public const int RenderIntervalMs = 50;
+    private const ulong MinimumDispatchIntervalMs = 100;
+    private const uint DefaultTransitionMs = 100;
     private readonly TrackInfo _trackInfo;
     private readonly LightFXTrack _track;
     private readonly List<BulbConfig> _bulbConfigs;
     private readonly PluginOptions _options;
+    private readonly Func<int> _getTimeOffsetMs;
     private readonly EffectRendererFactory _effectFactory;
     private readonly ILogger _logger;
     private readonly ChannelManager _channelManager;
@@ -45,7 +49,9 @@ public class PlaybackSession
 
     // Position as of the last Tick() call — used for seek detection and dispatch throttling
     private ulong _currentPositionMs;
-    private ulong _lastDispatchedMs;
+    private long _lastDispatchTimestampTicks;
+    private bool _hasRenderedPosition;
+    private long _lastSyncLogTimestampTicks;
 
     // Per-channel: index of last dispatched keyframe (for forward scanning)
     private readonly Dictionary<string, int> _channelKeyframeIndex = new();
@@ -65,12 +71,14 @@ public class PlaybackSession
         PlaybackMapping mapping,
         PluginOptions options,
         EffectRendererFactory effectFactory,
-        ILogger logger)
+        ILogger logger,
+        Func<int>? getTimeOffsetMs = null)
     {
         _trackInfo = trackInfo;
         _track = trackInfo.Track;
         _bulbConfigs = bulbConfigs;
         _options = options;
+        _getTimeOffsetMs = getTimeOffsetMs ?? (() => _options.GlobalTimeOffsetMs);
         _effectFactory = effectFactory;
         _logger = logger;
 
@@ -91,6 +99,7 @@ public class PlaybackSession
 
     public PlaybackState State => _state;
     public ulong CurrentPositionMs => _currentPositionMs;
+    public bool ClockStarted => _clockStarted;
 
     /// <summary>Initialize drivers and dispatch the first keyframe state (no bare power-on).</summary>
     public async Task StartAsync()
@@ -182,14 +191,14 @@ public class PlaybackSession
         _state = PlaybackState.Playing;
     }
 
-    /// <summary>Update the current playback position from Emby's progress events.</summary>
-    public void UpdatePosition(ulong positionMs)
+    /// <summary>Update the clock from a progress event or a changed Emby session sample.</summary>
+    public void UpdatePosition(
+        ulong positionMs,
+        bool acceptSmallBackwardCorrection = false,
+        string source = "progress event")
     {
-        // Apply global time offset
-        var offset = _options.GlobalTimeOffsetMs;
-        var adjusted = offset >= 0
-            ? positionMs + (ulong)offset
-            : positionMs > (ulong)(-offset) ? positionMs - (ulong)(-offset) : 0;
+        // The synchronization clock stays in movie time; offset only affects sampling.
+        var adjusted = positionMs;
 
         // Compute our extrapolated position for comparison
         var extrapolated = _syncPositionMs;
@@ -202,6 +211,19 @@ public class PlaybackSession
 
         if (_clockStarted && (_state == PlaybackState.Playing || _state == PlaybackState.Paused))
         {
+            var driftMs = adjusted >= extrapolated
+                ? (long)(adjusted - extrapolated)
+                : -(long)(extrapolated - adjusted);
+            var nowTicks = Stopwatch.GetTimestamp();
+            if (Math.Abs(driftMs) >= 250
+                && nowTicks - _lastSyncLogTimestampTicks >= 5 * Stopwatch.Frequency)
+            {
+                _logger.Debug(
+                    "Playback clock sync ({0}): predicted={1}ms reported={2}ms drift={3}ms",
+                    source, extrapolated, adjusted, driftMs);
+                _lastSyncLogTimestampTicks = nowTicks;
+            }
+
             if (adjusted < extrapolated)
             {
                 // Emby is reporting a position BEHIND our clock
@@ -214,12 +236,12 @@ public class PlaybackSession
                     _activeEffects.Clear();
                     _expandedEffects.Clear();
                     _lastSentCommands.Clear();
-                    _lastDispatchedMs = 0;
+                    _lastDispatchTimestampTicks = 0;
                 }
-                else
+                else if (!acceptSmallBackwardCorrection)
                 {
-                    // Small backward drift — Emby's event is stale, ignore it.
-                    // Our Stopwatch-based clock is more accurate for sub-second timing.
+                    // A progress event can be stale. Poll samples are only applied
+                    // when the session's reported position changes.
                     return;
                 }
             }
@@ -235,7 +257,7 @@ public class PlaybackSession
                     _activeEffects.Clear();
                     _expandedEffects.Clear();
                     _lastSentCommands.Clear();
-                    _lastDispatchedMs = 0;
+                    _lastDispatchTimestampTicks = 0;
                 }
                 // Small forward drift or exact match — accept the correction below
             }
@@ -263,18 +285,30 @@ public class PlaybackSession
             // Extrapolate current position from the last Emby sync point
             var elapsedMs = (ulong)((Stopwatch.GetTimestamp() - _syncTimestampTicks)
                 * 1000.0 / Stopwatch.Frequency);
-            _currentPositionMs = _syncPositionMs + elapsedMs;
+            var trackPositionMs = PlaybackPositionSync.TrackPositionMs(
+                _syncPositionMs + elapsedMs, _getTimeOffsetMs());
+            if (_hasRenderedPosition && trackPositionMs < _currentPositionMs)
+            {
+                _channelKeyframeIndex.Clear();
+                _activeEffects.Clear();
+                _expandedEffects.Clear();
+                _lastSentCommands.Clear();
+                _lastDispatchTimestampTicks = 0;
+            }
+            _currentPositionMs = trackPositionMs;
+            _hasRenderedPosition = true;
 
             ProcessKeyframes(_currentPositionMs);
             _channelManager.ClearEffectStates();
             ProcessEffects(_currentPositionMs);
 
             // Dispatch to bulbs if enough time has elapsed since last dispatch
-            var minInterval = (ulong)Math.Max(_options.PollIntervalMs / 2, 50);
-            if (_currentPositionMs - _lastDispatchedMs >= minInterval || _lastDispatchedMs == 0)
+            var nowTicks = Stopwatch.GetTimestamp();
+            if (_lastDispatchTimestampTicks == 0 ||
+                (nowTicks - _lastDispatchTimestampTicks) * 1000.0 / Stopwatch.Frequency >= MinimumDispatchIntervalMs)
             {
                 _ = DispatchCurrentState();
-                _lastDispatchedMs = _currentPositionMs;
+                _lastDispatchTimestampTicks = nowTicks;
             }
         }
         catch (Exception ex)
@@ -425,26 +459,26 @@ public class PlaybackSession
         try
         {
             var caps = driver.GetCapabilities();
-            var transitionMs = Math.Max(caps.MinTransitionMs, (uint)(_options.PollIntervalMs / 2));
+            var transitionMs = Math.Max(caps.MinTransitionMs, DefaultTransitionMs);
 
             if (command.ColorTemperature > 0 && caps.SupportsColorTemp)
             {
-                _logger.Debug("→ Bulb '{0}': CT={1}K bright={2} trans={3}ms",
-                    bulbId, command.ColorTemperature, command.Brightness, transitionMs);
+                _logger.Debug("→ Bulb '{0}' at {1}ms: CT={2}K bright={3} trans={4}ms",
+                    bulbId, _currentPositionMs, command.ColorTemperature, command.Brightness, transitionMs);
                 await driver.SetColorTemperature(
                     command.ColorTemperature, command.Brightness, transitionMs);
             }
             else if (caps.SupportsRgb)
             {
-                _logger.Debug("→ Bulb '{0}': RGB({1},{2},{3}) bright={4} trans={5}ms",
-                    bulbId, command.R, command.G, command.B, command.Brightness, transitionMs);
+                _logger.Debug("→ Bulb '{0}' at {1}ms: RGB({2},{3},{4}) bright={5} trans={6}ms",
+                    bulbId, _currentPositionMs, command.R, command.G, command.B, command.Brightness, transitionMs);
                 await driver.SetState(
                     command.R, command.G, command.B, command.Brightness, transitionMs);
             }
             else
             {
-                _logger.Debug("→ Bulb '{0}': brightness={1} trans={2}ms",
-                    bulbId, command.Brightness, transitionMs);
+                _logger.Debug("→ Bulb '{0}' at {1}ms: brightness={2} trans={3}ms",
+                    bulbId, _currentPositionMs, command.Brightness, transitionMs);
                 await driver.SetBrightness(command.Brightness, transitionMs);
             }
         }
