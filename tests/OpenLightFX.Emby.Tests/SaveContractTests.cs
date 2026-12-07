@@ -142,7 +142,12 @@ public class SaveContractTests
             Assert.Equal(1, doc.RootElement.GetProperty("version").GetInt32());
             Assert.False(doc.RootElement.TryGetProperty("undo", out _));
             Assert.False(doc.RootElement.TryGetProperty("duration", out _));
-            Assert.Equal("Intro", doc.RootElement.GetProperty("sceneMarkers")[0].GetProperty("label").GetString());
+            Assert.False(doc.RootElement.TryGetProperty("sceneMarkers", out _));
+            Assert.Equal("Walls", doc.RootElement.GetProperty("channelGroups")[0].GetProperty("name").GetString());
+            var migrated = StudioSidecar.ExtractSceneMarkers(Encoding.UTF8.GetBytes(body));
+            Assert.Equal(new[] { (1000L, "Intro") }, migrated.Markers);
+            using var migratedDoc = JsonDocument.Parse(migrated.Document);
+            Assert.False(migratedDoc.RootElement.TryGetProperty("sceneMarkers", out _));
 
             Assert.Throws<ArgumentException>(() => StudioSidecar.Normalize("{\"version\":2}"u8.ToArray()));
             Assert.Throws<ArgumentException>(() => StudioSidecar.Normalize("not-json"u8.ToArray()));

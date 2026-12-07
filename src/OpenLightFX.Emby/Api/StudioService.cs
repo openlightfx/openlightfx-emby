@@ -502,6 +502,8 @@ public class StudioService : IService, IRequiresRequest
 
     public IRequest Request { get; set; } = null!;
 
+    protected virtual SceneCutStore OpenSceneCutStore() => SceneCutStore.Open();
+
     public StudioService(
         ILibraryManager library,
         ILogManager logManager,
@@ -780,17 +782,18 @@ public class StudioService : IService, IRequiresRequest
     {
         var item = RequireItem(request.ItemId);
         var itemId = PublicItemId(item);
-        var saved = SceneCutStore.Open().TryLoad(itemId);
+        var saved = OpenSceneCutStore().TryLoad(itemId);
         var proxyPath = string.IsNullOrEmpty(item.Path) ? null : ProxyOutputPath(item);
         var current = proxyPath != null && StudioProxyJob.IsComplete(proxyPath)
             ? SceneCutSource.Capture(proxyPath)
             : null;
         var detection = SceneCutDetectionJobs.FindRunning(itemId);
-        if (detection != null) saved = detection.PartialDocument().WithManualFrom(saved);
         var liveSeconds = item.RunTimeTicks is long ticks && ticks > 0
             ? ticks / (double)TimeSpan.TicksPerSecond
             : 0;
-        return SceneCutApi.Response(itemId, saved, current, detection != null, liveSeconds);
+        return detection == null
+            ? SceneCutApi.Response(itemId, saved, current, running: false, liveSeconds)
+            : SceneCutApi.PartialResponse(itemId, saved, detection.PartialDocument(), current, liveSeconds);
     }
 
     public object Post(PostStudioSceneMarker request) =>
@@ -831,6 +834,34 @@ public class StudioService : IService, IRequiresRequest
             var marker = RequireSceneMarker(document, request.MarkerId);
             return document.Markers.Remove(marker);
         }, request.MarkerId);
+
+    public object Post(PostStudioSceneMarkerTransition request)
+    {
+        var item = RequireItem(request.ItemId);
+        var itemId = PublicItemId(item);
+        var liveSeconds = item.RunTimeTicks is long ticks && ticks > 0
+            ? ticks / (double)TimeSpan.TicksPerSecond : 0;
+        var proxyPath = string.IsNullOrEmpty(item.Path) ? null : ProxyOutputPath(item);
+        SceneCutSource? CurrentSource() => proxyPath != null && StudioProxyJob.IsComplete(proxyPath)
+            ? SceneCutSource.Capture(proxyPath) : null;
+        try
+        {
+            var (document, receipt) = OpenSceneCutStore().Transition(itemId, liveSeconds,
+                request.OperationId, request.MarkerId, request.Expected, request.Desired, CurrentSource, request.ExpectedVersion);
+            return SceneCutApi.TransitionResponse(itemId, document, receipt, CurrentSource(),
+                SceneCutActivity.IsRunning(itemId), liveSeconds);
+        }
+        catch (SceneMarkerOperationIdConflictException ex)
+        {
+            return WithStatus(JsonResult(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                new { error = "operation_id_reused", message = ex.Message })), HttpStatusCode.Conflict);
+        }
+        catch (ArgumentException ex)
+        {
+            return WithStatus(JsonResult(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                new { error = "invalid_transition", message = ex.Message })), HttpStatusCode.BadRequest);
+        }
+    }
 
     public async Task<object> Post(PostStudioSceneCuts request)
     {
@@ -891,14 +922,15 @@ public class StudioService : IService, IRequiresRequest
         // A finishing run replaces detected markers, so editing one now would be lost.
         if (detection != null && markerId != null && !markerId.StartsWith("m", StringComparison.Ordinal))
             throw new ConflictException("Wait for scene detection to finish before editing detected scene markers");
-        var saved = SceneCutStore.Open().Update(itemId, liveSeconds, document =>
-            edit(document, document.DurationSeconds > 0 ? document.DurationSeconds : liveSeconds));
+        var saved = OpenSceneCutStore().Update(itemId, liveSeconds, document =>
+            edit(document, document.EffectiveDuration(liveSeconds)));
         var proxyPath = string.IsNullOrEmpty(item.Path) ? null : ProxyOutputPath(item);
         var current = proxyPath != null && StudioProxyJob.IsComplete(proxyPath)
             ? SceneCutSource.Capture(proxyPath)
             : null;
-        var shown = detection != null ? detection.PartialDocument().WithManualFrom(saved) : saved;
-        return SceneCutApi.Response(itemId, shown, current, detection != null, liveSeconds);
+        return detection == null
+            ? SceneCutApi.Response(itemId, saved, current, running: false, liveSeconds)
+            : SceneCutApi.PartialResponse(itemId, saved, detection.PartialDocument(), current, liveSeconds);
     }
 
     private static SceneMarkerEntry RequireSceneMarker(SceneCutDocument document, string markerId) =>
@@ -1491,7 +1523,7 @@ public class StudioService : IService, IRequiresRequest
 
     private StudioTrackIndex? IndexOrNull() => ServerEntryPoint.Instance?.StudioTrackIndex;
 
-    private BaseItem RequireItem(string itemId)
+    protected virtual BaseItem RequireItem(string itemId)
     {
         var item = FindItem(itemId);
         if (item == null)

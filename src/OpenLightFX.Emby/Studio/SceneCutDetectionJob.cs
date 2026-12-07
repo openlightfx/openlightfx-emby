@@ -60,25 +60,28 @@ public sealed class SceneCutDetectionJob
 
     public void Start(string ffmpegPath, bool hdr, string? colorTransfer, bool zscale, int videoStreamIndex)
     {
+        // Store gate precedes the job gate: a processing snapshot must never precede activity.
+        lock (SceneCutStore.IoGate)
         lock (_gate)
         {
             if (_state != "pending") return;
+            SceneCutActivity.Enter(ItemId);
             _state = "processing";
         }
-        SceneCutActivity.Enter(ItemId);
         _ = Task.Run(() => RunAsync(ffmpegPath, hdr, colorTransfer, zscale, videoStreamIndex));
     }
 
     public void BeginProxyStream()
     {
+        lock (SceneCutStore.IoGate)
         lock (_gate)
         {
             if (_state != "pending") return;
-            _state = "processing";
             _proxyDetector = new ContentDetector(_threshold);
             _proxyFailed = false;
+            SceneCutActivity.Enter(ItemId);
+            _state = "processing";
         }
-        SceneCutActivity.Enter(ItemId);
     }
 
     public async Task ConsumeProxyFramesAsync(Stream stream)

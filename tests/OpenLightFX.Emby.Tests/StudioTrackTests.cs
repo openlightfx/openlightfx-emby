@@ -299,9 +299,10 @@ public class StudioPreviewTests
         await session.SubmitFrameAsync(new[] { Sample(0) }, T0);
         await session.SubmitFrameAsync(new[] { Sample(100) }, T0.AddSeconds(1));
 
-        Assert.Equal(2, driver.States.Count);
-        Assert.Equal(50u, driver.States[^1].Brightness);
-        Assert.True(driver.States[^1].TransitionMs >= 200);
+        Assert.Equal(new[] { false }, driver.Power);
+        var softened = Assert.Single(driver.States);
+        Assert.Equal(50u, softened.Brightness);
+        Assert.True(softened.TransitionMs >= 200);
         await session.DisposeAsync();
     }
 
@@ -387,7 +388,7 @@ public class StudioPreviewTests
         await session.SubmitFrameAsync(
             new[] { new StudioPreviewSample("b1", 255, 210, 175, 50, 0, 4200) }, T0);
 
-        Assert.Equal(new[] { (4200u, 50u, 0u) }, driver.Temperatures);
+        Assert.Equal(new[] { (4200u, 50u, driver.Capabilities.MinTransitionMs) }, driver.Temperatures);
         Assert.Empty(driver.States);
         await session.DisposeAsync();
     }

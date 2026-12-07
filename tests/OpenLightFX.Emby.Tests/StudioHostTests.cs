@@ -33,6 +33,7 @@ public class StudioAssetAuthTests
     }
 }
 
+[Collection("Studio cookie tickets")]
 public class StudioCookieTicketTests
 {
     private static readonly DateTimeOffset Now = new(2026, 11, 12, 12, 0, 0, TimeSpan.Zero);
@@ -181,6 +182,7 @@ public class StudioAssetCatalogTests
     }
 }
 
+[Collection("Studio cookie tickets")]
 public class StudioStreamUrlTests
 {
     [Fact]

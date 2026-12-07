@@ -9,18 +9,21 @@ namespace OpenLightFX.Emby.Tests;
 public sealed class SceneCutStoreTests
 {
     [Fact]
-    public void Saved_cuts_round_trip_as_ascending_seconds_with_detector_settings()
+    public void Saved_detected_markers_round_trip_with_detector_settings()
     {
         using var dir = new TempDir();
         var store = new SceneCutStore(dir.Path);
         var media = dir.File("movie.mkv", "abcdefghij");
         var source = SceneCutSource.Capture(media);
-        store.Save(SceneCutDocument.Create("42", source, 35, 256, 90.5, new[] { 48, 15, 48 }));
+        store.SaveDetection(SceneCutDocument.Create("42", source, 35, 256, 90.5, new[] { 48, 15, 48 }));
 
         var loaded = store.TryLoad("42");
         Assert.NotNull(loaded);
         Assert.Equal("42", loaded!.ItemId);
-        Assert.Equal(new[] { 15 / 24.0, 48 / 24.0 }, loaded.Cuts);
+        Assert.Equal(new long[] { 625, 2000 }, loaded.Markers.Select(marker => marker.TimeMs));
+        Assert.Equal(new[] { "d625", "d2000" }, loaded.Markers.Select(marker => marker.Id));
+        Assert.All(loaded.Markers, marker => Assert.Equal(SceneMarkerEntry.Detected, marker.Kind));
+        Assert.Equal(new[] { 0.625, 2.0 }, loaded.CutSeconds());
         Assert.Equal(90.5, loaded.DurationSeconds);
         Assert.Equal(media, loaded.Source.Path);
         Assert.Equal(new FileInfo(media).Length, loaded.Source.Size);
@@ -34,9 +37,32 @@ public sealed class SceneCutStoreTests
         Assert.Equal("ready", loaded.Status(SceneCutSource.Capture(media), running: false));
         Assert.True(File.Exists(Path.Combine(dir.Path, "OpenLightFX", "scene-cuts", "42.json")));
 
-        store.Save(SceneCutDocument.Create("99", source, 27, 256, 1, new[] { 24 }));
-        Assert.Equal(2, loaded.Cuts.Count);
-        Assert.Single(store.TryLoad("99")!.Cuts);
+        store.SaveDetection(SceneCutDocument.Create("99", source, 27, 256, 1, new[] { 24 }));
+        Assert.Equal(2, loaded.Markers.Count);
+        Assert.Equal(1000, Assert.Single(store.TryLoad("99")!.Markers).TimeMs);
+    }
+
+    [Fact]
+    public void Redetection_replaces_detected_markers_and_preserves_manual_markers()
+    {
+        using var dir = new TempDir();
+        var store = new SceneCutStore(dir.Path);
+        var source = SceneCutSource.Capture(dir.File("movie.mkv", "movie"));
+        var original = SceneCutDocument.Create("42", source, 27, 256, 10, new[] { 24 });
+        store.SaveDetection(original);
+        store.Update("42", 10, document =>
+        {
+            document.Markers.Add(new SceneMarkerEntry { Id = "manual", TimeMs = 1500, Kind = SceneMarkerEntry.Manual, Label = "Scene" });
+            return true;
+        });
+
+        store.SaveDetection(SceneCutDocument.Create("42", source, 27, 256, 10, new[] { 48 }));
+
+        var markers = store.TryLoad("42")!.Markers;
+        Assert.Equal(new[] { "manual", "d2000" }, markers.Select(marker => marker.Id));
+        Assert.Equal("Scene", markers[0].Label);
+        Assert.Equal(SceneMarkerEntry.Manual, markers[0].Kind);
+        Assert.Equal(1500, markers[0].TimeMs);
     }
 
     [Fact]
@@ -46,7 +72,7 @@ public sealed class SceneCutStoreTests
         var store = new SceneCutStore(dir.Path);
         var media = dir.File("movie.mkv", "abcdefghij");
         var source = SceneCutSource.Capture(media);
-        store.Save(SceneCutDocument.Create("42", source, 27, 256, 10, new[] { 24 }));
+        store.SaveDetection(SceneCutDocument.Create("42", source, 27, 256, 10, new[] { 24 }));
 
         var moved = store.TryLoad("42")!;
         moved.Source.Path += ".moved";
@@ -56,7 +82,7 @@ public sealed class SceneCutStoreTests
         Assert.Equal("stale", store.TryLoad("42")!.Status(SceneCutSource.Capture(media), running: false));
 
         var current = SceneCutSource.Capture(media);
-        store.Save(SceneCutDocument.Create("42", current, 27, 256, 10, new[] { 24 }));
+        store.SaveDetection(SceneCutDocument.Create("42", current, 27, 256, 10, new[] { 24 }));
         var version = store.TryLoad("42")!;
         version.Detector.Version = "0";
         Assert.Equal("stale", version.Status(current, running: false));
@@ -77,7 +103,7 @@ public sealed class SceneCutStoreTests
         using var dir = new TempDir();
         var store = new SceneCutStore(dir.Path);
         var media = dir.File("movie.mkv", "abcdefghij");
-        store.Save(SceneCutDocument.Create("42", SceneCutSource.Capture(media), 27, 256, 10, new[] { 24 }));
+        store.SaveDetection(SceneCutDocument.Create("42", SceneCutSource.Capture(media), 27, 256, 10, new[] { 24 }));
         File.SetLastWriteTimeUtc(media, DateTime.UtcNow.AddHours(-3));
         var saved = store.TryLoad("42")!;
         Assert.Equal("stale", saved.Status(SceneCutSource.Capture(media), running: false));
@@ -91,8 +117,8 @@ public sealed class SceneCutStoreTests
         var store = new SceneCutStore(dir.Path);
         var media = dir.File("movie.mkv", "abcdefghij");
         var source = SceneCutSource.Capture(media);
-        store.Save(SceneCutDocument.Create("42", source, 27, 256, 90.5, new[] { 15, 48 }));
-        var ready = SceneCutApi.Response("42", store.TryLoad("42"), source, running: false, liveDurationSeconds: 1);
+        store.SaveDetection(SceneCutDocument.Create("42", source, 27, 256, 90.5, new[] { 15, 48 }));
+        var ready = SceneCutApi.Response("42", store.TryLoad("42"), source, running: false, liveDurationSeconds: 90.5);
         var json = JsonSerializer.Serialize(ready);
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -146,6 +172,9 @@ public sealed class SceneCutStoreTests
     {
         AssertRoute(typeof(GetStudioSceneCuts), "/OpenLightFX/Studio/Items/{ItemId}/SceneCuts", "GET", admin: false);
         AssertRoute(typeof(PostStudioSceneCuts), "/OpenLightFX/Studio/Items/{ItemId}/SceneCuts", "POST", admin: true);
+        AssertRoute(typeof(PostStudioSceneMarker), "/OpenLightFX/Studio/Items/{ItemId}/SceneCuts/Markers", "POST", admin: true);
+        AssertRoute(typeof(PutStudioSceneMarker), "/OpenLightFX/Studio/Items/{ItemId}/SceneCuts/Markers/{MarkerId}", "PUT", admin: true);
+        AssertRoute(typeof(DeleteStudioSceneMarker), "/OpenLightFX/Studio/Items/{ItemId}/SceneCuts/Markers/{MarkerId}", "DELETE", admin: true);
         AssertRoute(typeof(GetStudioSceneCutJob), "/OpenLightFX/Studio/SceneCuts/{JobId}", "GET", admin: true);
     }
 
