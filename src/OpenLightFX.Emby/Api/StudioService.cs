@@ -549,7 +549,13 @@ public class StudioService : IService, IRequiresRequest
             Recursive = true,
             IsVirtualItem = false,
             StartIndex = Math.Max(0, request.StartIndex ?? 0),
-            Limit = Math.Clamp(request.Limit ?? ItemSearchLimit, 1, ItemSearchLimit)
+            Limit = Math.Clamp(request.Limit ?? ItemSearchLimit, 1, ItemSearchLimit),
+            // Newest additions first, so a small limit returns the most recent movies.
+            OrderBy = new[]
+            {
+                (MediaBrowser.Model.Querying.ItemSortBy.DateCreated, MediaBrowser.Model.Entities.SortOrder.Descending),
+                (MediaBrowser.Model.Querying.ItemSortBy.SortName, MediaBrowser.Model.Entities.SortOrder.Ascending)
+            }
         };
 
         if (!string.IsNullOrWhiteSpace(request.Search))
