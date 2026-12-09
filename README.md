@@ -127,3 +127,8 @@ Utilities/                   → Color conversion, safety helpers
 ## License
 
 Proprietary — OpenLightFX
+
+The embedded OpenLightFX Studio web app uses [Lucide](https://lucide.dev) icons
+(`@lucide/svelte`, ISC license; some icons are derived from Feather under the MIT
+license). Its notices are in `THIRD_PARTY_NOTICES.md` in the Studio repository and
+in the embedded Studio files.
