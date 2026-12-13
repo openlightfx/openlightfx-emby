@@ -31,6 +31,7 @@ public class ServerEntryPoint : IServerEntryPoint
     private readonly ILibraryManager _libraryManager;
     private readonly IServerApplicationPaths _appPaths;
     private readonly ILogger _logger;
+    private readonly Func<IEnumerable<MediaBrowser.Controller.Session.SessionInfo>> _playbackSessionSnapshot;
 
     private readonly TrackParser _trackParser;
     private readonly TrackDiscoveryService _trackDiscoveryService;
@@ -47,6 +48,12 @@ public class ServerEntryPoint : IServerEntryPoint
     private readonly ConcurrentDictionary<string, PlaybackSession> _sessions = new();
     private readonly ConcurrentDictionary<string, PlaybackPositionReport> _latestPlaybackReports = new();
     private readonly ConcurrentDictionary<string, bool> _playbackLightingSuspended = new();
+    // Serializes Emby event/snapshot observations before assigning plugin-local observation versions.
+    private readonly object _gpuObservationGate = new();
+    private Task? _gpuObservationTask;
+    private long _gpuObservationVersion;
+    private bool _gpuObservationRequested;
+    private bool _gpuObservationDisposed;
 
     // Per-session lighting enabled toggle (EMB-152)
     private readonly ConcurrentDictionary<string, bool> _lightingEnabled = new();
@@ -61,23 +68,40 @@ public class ServerEntryPoint : IServerEntryPoint
     private readonly StudioPreviewHost _preview = new();
     private readonly StudioTrackIndex _studioTrackIndex;
     private readonly RoomStore _roomStore;
+    private readonly SceneIlluminationGpuYieldCoordinator _gpuYieldCoordinator;
+    // Explicit operator configuration only: inference is on a physically separate GPU host.
+    private readonly bool _illuminationWorkerGpuIsDedicated;
 
     private sealed record PlaybackPositionReport(ulong PositionMs, bool IsPaused, long ReceivedAtTicks);
+    private sealed record PendingGpuStop(string SessionId, string? ItemId, string? PlaySessionId, long Version);
+    private readonly Dictionary<string, PendingGpuStop> _pendingGpuStops = new(StringComparer.Ordinal);
 
     public ServerEntryPoint(
         ISessionManager sessionManager,
         ILibraryManager libraryManager,
         IServerApplicationPaths appPaths,
         ILogManager logManager)
+        : this(sessionManager, appPaths.DataPath, logManager.GetLogger("OpenLightFX"), () => sessionManager.Sessions,
+            () => Plugin.Instance?.DataFolderPath)
     {
-        _sessionManager = sessionManager;
         _libraryManager = libraryManager;
         _appPaths = appPaths;
-        _logger = logManager.GetLogger("OpenLightFX");
+    }
+
+    internal ServerEntryPoint(ISessionManager? sessionManager, string dataPath, ILogger logger,
+        Func<IEnumerable<MediaBrowser.Controller.Session.SessionInfo>>? sessionSnapshot = null,
+        Func<string?>? workerDataPath = null)
+    {
+        _sessionManager = sessionManager!;
+        _libraryManager = null!;
+        _appPaths = null!;
+        _logger = logger;
+        _illuminationWorkerGpuIsDedicated = Environment.GetEnvironmentVariable("OLFX_ILLUMINATION_DEDICATED_GPU") == "1";
+        _playbackSessionSnapshot = sessionSnapshot ?? (() => _sessionManager.Sessions);
 
         _trackParser = new TrackParser();
         _trackDiscoveryService = new TrackDiscoveryService(_trackParser, _logger);
-        _selectionService = new TrackSelectionService(appPaths.DataPath);
+        _selectionService = new TrackSelectionService(dataPath);
         _configService = new ConfigurationService();
         _effectFactory = new EffectRendererFactory();
 
@@ -85,8 +109,17 @@ public class ServerEntryPoint : IServerEntryPoint
         _discoveryCoordinator = new DiscoveryCoordinator();
         _identifyService = new IdentifyService();
         _studioTrackIndex = new StudioTrackIndex(
-            Path.Combine(appPaths.DataPath, "openlightfx-studio-tracks.json"));
-        _roomStore = new RoomStore(appPaths.DataPath);
+            Path.Combine(dataPath, "openlightfx-studio-tracks.json"));
+        _roomStore = new RoomStore(dataPath);
+        _gpuYieldCoordinator = new SceneIlluminationGpuYieldCoordinator(
+            () => workerDataPath == null
+                ? new SceneIlluminationWorkerConfigurationStore(dataPath).LoadForGpuOperations()
+                : workerDataPath() is { } path
+                    ? new SceneIlluminationWorkerConfigurationStore(path).LoadForGpuOperations()
+                    : null,
+            onError: ex => _logger.Warn("Optional illumination worker GPU coordination failed: {0}", ex.Message));
+        SceneIlluminationPlaybackFence.SetWorkerBusy(); // New server lifetime must confirm worker/session state before local inference admission.
+        SceneIlluminationPlaybackFence.MarkSessionSnapshotUnknown();
 
         Instance = this;
     }
@@ -101,6 +134,7 @@ public class ServerEntryPoint : IServerEntryPoint
         _sessionManager.PlaybackStart += OnPlaybackStart;
         _sessionManager.PlaybackStopped += OnPlaybackStopped;
         _sessionManager.PlaybackProgress += OnPlaybackProgress;
+        ReconcileGpuYield(); // Cover plugin startup after playback has already begun.
         _libraryManager.ItemAdded += OnLibraryItemChanged;
         _libraryManager.ItemUpdated += OnLibraryItemChanged;
 
@@ -128,6 +162,8 @@ public class ServerEntryPoint : IServerEntryPoint
         _sessionManager.PlaybackStart -= OnPlaybackStart;
         _sessionManager.PlaybackStopped -= OnPlaybackStopped;
         _sessionManager.PlaybackProgress -= OnPlaybackProgress;
+        _ = StopGpuObservationPump();
+        _ = _gpuYieldCoordinator.DisposeAsync();
         _libraryManager.ItemAdded -= OnLibraryItemChanged;
         _libraryManager.ItemUpdated -= OnLibraryItemChanged;
 
@@ -176,8 +212,13 @@ public class ServerEntryPoint : IServerEntryPoint
             _logger.Debug("PlaybackStart fired: session={0}", sessionId ?? "(null)");
 
             if (sessionId == null) return;
-
             var item = e.MediaInfo ?? e.Session?.NowPlayingItem;
+            if (!_illuminationWorkerGpuIsDedicated)
+                lock (_gpuObservationGate)
+                    SceneIlluminationPlaybackFence.ReportPlaybackStart(sessionId, item?.Id, e.PlaySessionId,
+                        SceneIlluminationPlaybackFence.NextVersion());
+            ReconcileGpuYield();
+
             if (item == null)
             {
                 _logger.Debug("PlaybackStart: no item info available for session={0}", sessionId);
@@ -203,8 +244,20 @@ public class ServerEntryPoint : IServerEntryPoint
         {
             var sessionId = e.Session?.Id;
             if (sessionId == null) return;
+            var stopObservationVersion = SceneIlluminationPlaybackFence.NextVersion();
 
-            Screen.Forget(sessionId);
+            try { Screen.Forget(sessionId); }
+            catch (Exception ex) { _logger.Warn("Could not forget stopped screen session {0}: {1}", sessionId, ex.Message); }
+
+            var stoppedItemId = e.MediaInfo?.Id ?? e.Session?.NowPlayingItem?.Id;
+            lock (_gpuObservationGate)
+            {
+                if (!_illuminationWorkerGpuIsDedicated && (stoppedItemId != null || !string.IsNullOrWhiteSpace(e.PlaySessionId)))
+                {
+                    if (!_pendingGpuStops.TryGetValue(sessionId, out var pending) || pending.Version <= stopObservationVersion)
+                        _pendingGpuStops[sessionId] = new(sessionId, stoppedItemId, e.PlaySessionId, stopObservationVersion);
+                }
+            }
             _latestPlaybackReports.TryRemove(sessionId, out _);
             if (_sessions.TryRemove(sessionId, out var session))
             {
@@ -213,10 +266,123 @@ public class ServerEntryPoint : IServerEntryPoint
             }
             _noTrackSessions.TryRemove(sessionId, out _);
             _lightingEnabled.TryRemove(sessionId, out _); // Reset toggle on stop (EMB-152)
+            ReconcileGpuYield();
         }
         catch (Exception ex)
         {
             _logger.ErrorException("Error stopping lighting session", ex);
+        }
+    }
+
+    private bool TryReadPlaybackObservationSnapshot(out SceneIlluminationPlaybackFence.SessionEvidence[] snapshot,
+        long? observationVersion = null)
+    {
+        try
+        {
+            if (_illuminationWorkerGpuIsDedicated)
+            {
+                snapshot = Array.Empty<SceneIlluminationPlaybackFence.SessionEvidence>();
+                return true;
+            }
+            var version = observationVersion ?? SceneIlluminationPlaybackFence.NextVersion();
+            snapshot = _playbackSessionSnapshot()
+                .Where(session => session.NowPlayingItem != null && !string.IsNullOrWhiteSpace(session.Id))
+                .Select(session => new SceneIlluminationPlaybackFence.SessionEvidence(
+                    session.Id, session.NowPlayingItem!.Id, ReadPlaySessionId(session), version))
+                .ToArray();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            snapshot = Array.Empty<SceneIlluminationPlaybackFence.SessionEvidence>();
+            _logger.Warn("Could not inspect Emby playback sessions for optional GPU coordination: {0}", ex.Message);
+            return false;
+        }
+    }
+
+    private static string? ReadPlaySessionId(MediaBrowser.Controller.Session.SessionInfo session)
+    {
+        var lastPlaySession = session.GetType().GetProperty("LastUpdatedPlaySessionInfo",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+            ?.GetValue(session);
+        var lastPlaySessionId = lastPlaySession?.GetType().GetProperty("Id",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+            ?.GetValue(lastPlaySession) as string;
+        if (!string.IsNullOrWhiteSpace(lastPlaySessionId)) return lastPlaySessionId;
+        return session.PlayState?.GetType().GetProperty("PlaySessionId")?.GetValue(session.PlayState) as string;
+    }
+
+    internal Task StopGpuObservationPump()
+    {
+        Task pending;
+        lock (_gpuObservationGate)
+        {
+            _gpuObservationDisposed = true;
+            _gpuObservationRequested = false;
+            pending = _gpuObservationTask ?? Task.CompletedTask;
+        }
+        SceneIlluminationPlaybackFence.SetWorkerBusy();
+        return pending;
+    }
+
+    private void ReconcileGpuYield()
+    {
+        lock (_gpuObservationGate)
+        {
+            if (_gpuObservationDisposed) return;
+            _gpuObservationVersion = SceneIlluminationPlaybackFence.NextVersion();
+            _gpuObservationRequested = true;
+            if (_gpuObservationTask == null || _gpuObservationTask.IsCompleted)
+                _gpuObservationTask = Task.Run(ProcessGpuObservationsAsync);
+        }
+    }
+
+    private async Task ProcessGpuObservationsAsync()
+    {
+        while (true)
+        {
+            long version;
+            lock (_gpuObservationGate)
+            {
+                if (_gpuObservationDisposed || !_gpuObservationRequested)
+                {
+                    _gpuObservationTask = null;
+                    return;
+                }
+                _gpuObservationRequested = false;
+                version = _gpuObservationVersion;
+            }
+
+            if (TryReadPlaybackObservationSnapshot(out var snapshot, version))
+            {
+                lock (_gpuObservationGate)
+                {
+                    SceneIlluminationPlaybackFence.ObserveSnapshot(snapshot);
+                    foreach (var pending in _pendingGpuStops.Values.ToArray())
+                    {
+                        if (pending.Version > version) continue; // This snapshot began before the stop evidence.
+                        var current = snapshot.FirstOrDefault(session => session.SessionId == pending.SessionId);
+                        var cleared = SceneIlluminationPlaybackFence.ReportPlaybackStop(pending.SessionId, pending.ItemId,
+                            pending.PlaySessionId, current?.ItemId, current?.PlaySessionId, snapshotReliable: true,
+                            pending.Version, currentSessionPresent: current != null);
+                        if (cleared || SceneIlluminationPlaybackFence.IsStopKnownStale(pending.SessionId,
+                            pending.ItemId, pending.PlaySessionId))
+                        {
+                            _pendingGpuStops.Remove(pending.SessionId);
+                            continue;
+                        }
+                        if (current != null) continue; // Same-item presence, even followed by absence, cannot identify a tokenless stop.
+                    }
+                }
+            }
+            else SceneIlluminationPlaybackFence.MarkSessionSnapshotUnknown();
+
+            var active = SceneIlluminationPlaybackFence.ActiveSessionIds;
+            _ = _gpuYieldCoordinator.ReconcileAsync(active, version).ContinueWith(task =>
+            {
+                if (task.Exception != null)
+                    _logger.Warn("Optional illumination worker GPU coordination failed: {0}", task.Exception.GetBaseException().Message);
+            }, TaskContinuationOptions.OnlyOnFaulted);
         }
     }
 
@@ -228,6 +394,12 @@ public class ServerEntryPoint : IServerEntryPoint
             if (sessionId == null) return;
 
             if (e.Session != null) Screen.Report(e.Session);
+            var progressItem = e.MediaInfo ?? e.Session?.NowPlayingItem;
+            if (!_illuminationWorkerGpuIsDedicated)
+                lock (_gpuObservationGate)
+                    SceneIlluminationPlaybackFence.ReportPlaybackProgress(sessionId, progressItem?.Id, e.PlaySessionId,
+                        SceneIlluminationPlaybackFence.NextVersion());
+            ReconcileGpuYield();
             if (Screen.OwnsDevice(e.Session?.DeviceId)) return;
 
             if (!_sessions.ContainsKey(sessionId))
@@ -279,6 +451,7 @@ public class ServerEntryPoint : IServerEntryPoint
 
     private void OnPollTick(object? sender, ElapsedEventArgs e)
     {
+        ReconcileGpuYield(); // Recheck failed/in-progress worker releases with bounded retry cadence.
         _ = ExpireScreenLeasesAsync();
 
         foreach (var (sessionId, session) in _sessions)

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/OpenLightFX.Emby/OpenLightFX.Emby.csproj" />
+    <Reference Include="MediaBrowser.Common"><HintPath>../../../lib/MediaBrowser.Common.dll</HintPath></Reference>
+    <Reference Include="MediaBrowser.Controller"><HintPath>../../../lib/MediaBrowser.Controller.dll</HintPath></Reference>
+    <Reference Include="MediaBrowser.Model"><HintPath>../../../lib/MediaBrowser.Model.dll</HintPath></Reference>
+    <Reference Include="Emby.Web.GenericEdit"><HintPath>../../../lib/Emby.Web.GenericEdit.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

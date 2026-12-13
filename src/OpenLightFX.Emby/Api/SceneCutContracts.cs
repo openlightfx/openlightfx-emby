@@ -135,6 +135,8 @@ public sealed class StudioSceneCutsResponse
     [DataMember(Name = "markerVersions"), JsonPropertyName("markerVersions")] public Dictionary<string, long> MarkerVersions { get; set; } = new(StringComparer.Ordinal);
     [DataMember(Name = "updatedAt"), JsonPropertyName("updatedAt")] public string UpdatedAt { get; set; } = "";
     [DataMember(Name = "detectionGeneration"), JsonPropertyName("detectionGeneration")] public string DetectionGeneration { get; set; } = "";
+    [DataMember(Name = "sourceRevision"), JsonPropertyName("sourceRevision")] public string SourceRevision { get; set; } = "";
+    [DataMember(Name = "boundaryRevision"), JsonPropertyName("boundaryRevision")] public string BoundaryRevision { get; set; } = "";
 }
 
 [DataContract]
@@ -195,6 +197,8 @@ public static class SceneCutApi
                 Markers = manual.Select(marker => MarkerResponse(marker, "", saved)).ToList(),
                 MarkerVersions = Versions(saved),
                 UpdatedAt = saved?.UpdatedAt ?? "",
+                SourceRevision = SceneIlluminationBoundaryIdentity.SourceRevision(current, saved),
+                BoundaryRevision = SceneIlluminationBoundaryIdentity.MarkerRevision(durationSeconds, manual.Select(marker => marker.TimeMs)),
                 Detector = Defaults()
             };
         }
@@ -214,6 +218,8 @@ public static class SceneCutApi
             MarkerVersions = Versions(saved),
             DetectionGeneration = saved.DetectionGeneration,
             UpdatedAt = saved.UpdatedAt,
+            SourceRevision = SceneIlluminationBoundaryIdentity.SourceRevision(current, saved),
+            BoundaryRevision = SceneIlluminationBoundaryIdentity.MarkerRevision(durationSeconds, markers.Select(marker => marker.TimeMs)),
             Detector = new StudioSceneCutDetectorResponse
             {
                 Name = saved.Detector.Name,

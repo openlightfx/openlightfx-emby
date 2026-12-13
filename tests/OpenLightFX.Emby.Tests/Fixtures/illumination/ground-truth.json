@@ -1,0 +1,282 @@
+{
+  "formatVersion": 1,
+  "coordinateFrame": {
+    "handedness": "right-handed",
+    "axes": {
+      "x": "viewer-right",
+      "y": "up",
+      "z": "screen-front"
+    },
+    "direction": "unit vector [x,y,z]; angular units are radians"
+  },
+  "radiometry": {
+    "colorSpace": "linear RGB",
+    "radianceUnit": "arbitrary linear radiance units",
+    "temporalRanges": "half-open [startMs,endMs); integer milliseconds from clip start"
+  },
+  "scenes": [
+    {
+      "name": "front",
+      "uniformRadiance": [0, 0, 0],
+      "sources": [
+        {
+          "direction": [0, 0, 1],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [1, 0.1, 0.05]
+        }
+      ]
+    },
+    {
+      "name": "back",
+      "uniformRadiance": [0, 0, 0],
+      "sources": [
+        {
+          "direction": [0, 0, -1],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [1, 0.1, 0.05]
+        }
+      ]
+    },
+    {
+      "name": "left",
+      "uniformRadiance": [0, 0, 0],
+      "sources": [
+        {
+          "direction": [-1, 0, 0],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [0.05, 0.2, 1]
+        }
+      ]
+    },
+    {
+      "name": "right",
+      "uniformRadiance": [0, 0, 0],
+      "sources": [
+        {
+          "direction": [1, 0, 0],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [0.05, 0.2, 1]
+        }
+      ]
+    },
+    {
+      "name": "overhead",
+      "uniformRadiance": [0, 0, 0],
+      "sources": [
+        {
+          "direction": [0, 1, 0],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [0.1, 1, 0.2]
+        }
+      ]
+    },
+    {
+      "name": "uniform",
+      "uniformRadiance": [0.2, 0.3, 0.4],
+      "sources": []
+    },
+    {
+      "name": "dark",
+      "uniformRadiance": [0, 0, 0],
+      "sources": []
+    },
+    {
+      "name": "warm-rear-left",
+      "uniformRadiance": [0, 0, 0],
+      "sources": [
+        {
+          "direction": [-0.7071067811865476, 0, -0.7071067811865476],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [1, 0.35, 0.08]
+        }
+      ]
+    },
+    {
+      "name": "colored",
+      "uniformRadiance": [0, 0, 0],
+      "sources": [
+        {
+          "direction": [1, 0, 0],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [1, 0, 0]
+        },
+        {
+          "direction": [0, 0, -1],
+          "angularRadiusRadians": 0.2617993877991494,
+          "radiance": [0, 0, 2]
+        }
+      ]
+    }
+  ],
+  "temporalScenes": [
+    {
+      "name": "long-hold",
+      "durationMs": 120000,
+      "states": [
+        {
+          "rangeMs": [0, 120000],
+          "illumination": "front"
+        }
+      ],
+      "eventTimesMs": [],
+      "observations": [
+        {
+          "timeMs": 0,
+          "kind": "stable",
+          "detail": "unchanged visible frame evidence"
+        }
+      ]
+    },
+    {
+      "name": "short-hold",
+      "durationMs": 2000,
+      "states": [
+        {
+          "rangeMs": [0, 2000],
+          "illumination": "front"
+        }
+      ],
+      "eventTimesMs": [],
+      "observations": [
+        {
+          "timeMs": 0,
+          "kind": "stable",
+          "detail": "unchanged visible frame evidence"
+        }
+      ]
+    },
+    {
+      "name": "cuts-and-lighting",
+      "durationMs": 12000,
+      "states": [
+        {
+          "rangeMs": [0, 4000],
+          "illumination": "front"
+        },
+        {
+          "rangeMs": [4000, 8000],
+          "illumination": "left"
+        },
+        {
+          "rangeMs": [8000, 12000],
+          "illumination": "right"
+        }
+      ],
+      "eventTimesMs": [4000, 8000],
+      "observations": [
+        {
+          "timeMs": 4000,
+          "kind": "hard-cut",
+          "detail": "visible scene discontinuity"
+        },
+        {
+          "timeMs": 8000,
+          "kind": "color-change",
+          "detail": "visible warm-to-blue change"
+        }
+      ]
+    },
+    {
+      "name": "brightness-flash-fade",
+      "durationMs": 6000,
+      "states": [
+        {
+          "rangeMs": [0, 1000],
+          "illumination": "front"
+        },
+        {
+          "rangeMs": [1000, 1200],
+          "illumination": "uniform"
+        },
+        {
+          "rangeMs": [1200, 2000],
+          "illumination": "front"
+        },
+        {
+          "rangeMs": [2000, 4000],
+          "illumination": "front",
+          "radianceMultiplier": [1, 0]
+        },
+        {
+          "rangeMs": [4000, 6000],
+          "illumination": "dark"
+        }
+      ],
+      "eventTimesMs": [1000, 1200, 2000, 4000, 6000],
+      "observations": [
+        {
+          "timeMs": 1000,
+          "kind": "brightness-change",
+          "detail": "brief brighter pulse begins"
+        },
+        {
+          "timeMs": 1200,
+          "kind": "flash",
+          "detail": "brief visible pulse ends at 1.2 s"
+        },
+        {
+          "timeMs": 2000,
+          "kind": "fade",
+          "detail": "fade to darkness begins"
+        },
+        {
+          "timeMs": 4000,
+          "kind": "darkness",
+          "detail": "fully dark state begins"
+        }
+      ]
+    },
+    {
+      "name": "rotation-and-foreground",
+      "durationMs": 8000,
+      "states": [
+        {
+          "rangeMs": [0, 4000],
+          "illumination": "front",
+          "cameraYawRadians": 0
+        },
+        {
+          "rangeMs": [4000, 8000],
+          "illumination": "front",
+          "cameraYawRadians": 1.5707963267948966
+        }
+      ],
+      "eventTimesMs": [4000],
+      "observations": [
+        {
+          "timeMs": 1000,
+          "kind": "foreground-only",
+          "detail": "moving foreground object; light unchanged"
+        },
+        {
+          "timeMs": 4000,
+          "kind": "camera-rotation",
+          "detail": "viewpoint rotates; camera-relative direction changes"
+        }
+      ]
+    },
+    {
+      "name": "visually-unchanged-offscreen-change",
+      "durationMs": 5000,
+      "states": [
+        {
+          "rangeMs": [0, 2500],
+          "illumination": "front"
+        },
+        {
+          "rangeMs": [2500, 5000],
+          "illumination": "back"
+        }
+      ],
+      "eventTimesMs": [2500],
+      "observations": [
+        {
+          "timeMs": 0,
+          "kind": "stable",
+          "detail": "sampled visible pixels unchanged throughout"
+        }
+      ],
+      "offscreenChangeAtMs": [2500]
+    }
+  ]
+}
